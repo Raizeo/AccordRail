@@ -94,10 +94,10 @@ func validateNewEvent(event NewEvent) error {
 // Enqueue inserts an outbox event within the caller's transaction so domain state
 // and event creation commit or roll back atomically.
 //
-// If an event with the same idempotency_key already exists with matching
-// organization_id, event_type, aggregate_type, aggregate_id, and payload,
-// Enqueue returns (existingID, false, nil). If any of those fields differ,
-// Enqueue returns ErrIdempotencyConflict.
+// Idempotency keys are scoped to the event's organization, with a separate
+// global scope for system events (nil OrganizationID). Within that scope,
+// matching event_type, aggregate_type, aggregate_id, and payload return
+// (existingID, false, nil); differing attributes return ErrIdempotencyConflict.
 func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string, bool, error) {
 	if tx == nil {
 		return "", false, errors.New("outbox enqueue requires a non-nil transaction")
@@ -110,7 +110,7 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string,
 		maxAttempts = defaultMaxAttempts
 	}
 
-	const insertSQL = `
+	const insertPrefix = `
 		INSERT INTO outbox_events (
 			organization_id,
 			event_type,
@@ -121,23 +121,37 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string,
 			max_attempts
 		)
 		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
-		ON CONFLICT (idempotency_key) DO NOTHING
-		RETURNING id
 	`
 
-	const selectExistingSQL = `
+	const selectPrefix = `
 		SELECT
 			id,
 			(
-				organization_id IS NOT DISTINCT FROM $2
-				AND event_type = $3
-				AND aggregate_type = $4
-				AND aggregate_id = $5
-				AND payload = $6::jsonb
+				event_type = $2
+				AND aggregate_type = $3
+				AND aggregate_id = $4
+				AND payload = $5::jsonb
 			) AS matches
 		FROM outbox_events
 		WHERE idempotency_key = $1
 	`
+
+	// Infer the partial unique index for the same scope used by the lookup.
+	// A duplicate in another scope must neither block insertion nor be read.
+	insertSQL := insertPrefix + `
+		ON CONFLICT (idempotency_key) WHERE organization_id IS NULL DO NOTHING
+		RETURNING id
+	`
+	selectExistingSQL := selectPrefix + `AND organization_id IS NULL`
+	selectArgs := []any{event.IdempotencyKey, event.EventType, event.AggregateType, event.AggregateID, string(event.Payload)}
+	if event.OrganizationID != nil {
+		insertSQL = insertPrefix + `
+			ON CONFLICT (organization_id, idempotency_key) WHERE organization_id IS NOT NULL DO NOTHING
+			RETURNING id
+		`
+		selectExistingSQL = selectPrefix + `AND organization_id = $6`
+		selectArgs = append(selectArgs, event.OrganizationID)
+	}
 
 	// Retry once if the conflicting row is deleted between INSERT and SELECT under READ COMMITTED.
 	for attempt := 0; attempt < 2; attempt++ {
@@ -161,16 +175,7 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string,
 		}
 
 		var matches bool
-		err = tx.QueryRow(
-			ctx,
-			selectExistingSQL,
-			event.IdempotencyKey,
-			event.OrganizationID,
-			event.EventType,
-			event.AggregateType,
-			event.AggregateID,
-			string(event.Payload),
-		).Scan(&id, &matches)
+		err = tx.QueryRow(ctx, selectExistingSQL, selectArgs...).Scan(&id, &matches)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
