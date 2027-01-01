@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"unicode/utf8"
 )
 
 // RuleSet is one released version of the reconciliation rules. Once a version
@@ -57,13 +58,37 @@ var released = func() *Registry {
 
 // Reconcile applies exactly the rule set named by in.RuleSetVersion. An
 // unregistered version returns an *UnknownRuleSetError; no other version is
-// used in its place.
+// used in its place. An input that JSON cannot hold exactly is rejected before
+// any rule set sees it.
 func (r *Registry) Reconcile(in ReconciliationInput) (ReconciliationRun, error) {
 	ruleSet, ok := r.ruleSets[in.RuleSetVersion]
 	if !ok {
 		return ReconciliationRun{}, &UnknownRuleSetError{Version: in.RuleSetVersion}
 	}
+	if err := checkEncodable(in); err != nil {
+		return ReconciliationRun{}, err
+	}
 	return ruleSet.Reconcile(in)
+}
+
+// checkEncodable rejects input that a run stored as JSON would lose: JSON
+// replaces invalid UTF-8, and RFC 3339 years have four digits. It is not part of
+// a rule set, because it decides only whether a run can be recorded.
+func checkEncodable(in ReconciliationInput) error {
+	for _, field := range []struct{ name, value string }{
+		{"transaction ID", in.TransactionID},
+		{"agreement version ID", in.AgreementVersionID},
+		{"invoice ID", in.InvoiceID},
+		{"unit", in.Unit},
+	} {
+		if !utf8.ValidString(field.value) {
+			return fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalidInput, field.name)
+		}
+	}
+	if year := in.EvaluatedAt.UTC().Year(); year < 0 || year > 9999 {
+		return fmt.Errorf("%w: evaluation timestamp must be in the years 0 to 9999", ErrInvalidInput)
+	}
+	return nil
 }
 
 // Replay reruns a recorded input under the rule set version it names.
