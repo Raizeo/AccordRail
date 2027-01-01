@@ -1,0 +1,11 @@
+go test fuzz v1
+string("0")
+string("0")
+string("\xfd")
+string("0")
+string("v1")
+string("AAA")
+string("AAA")
+int64(1798859045)
+int64(999999999)
+int(0)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeRuleSet string
@@ -122,6 +123,30 @@ func TestRegistrySelectsExactVersion(t *testing.T) {
 	var unknown *UnknownRuleSetError
 	if !errors.As(err, &unknown) || unknown.Version != "v3" || !errors.Is(err, ErrUnknownRuleSet) {
 		t.Errorf("error %v, want an UnknownRuleSetError for v3", err)
+	}
+}
+
+func TestRegistryRejectsWhatJSONCannotHold(t *testing.T) {
+	registry, err := NewRegistry(ruleSetV1{}, fakeRuleSet("v2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*ReconciliationInput){
+		"transaction":       func(in *ReconciliationInput) { in.TransactionID = "txn-\xff" },
+		"agreement version": func(in *ReconciliationInput) { in.AgreementVersionID = "v\xff" },
+		"invoice":           func(in *ReconciliationInput) { in.InvoiceID = "inv-\xff" },
+		"unit":              func(in *ReconciliationInput) { in.Unit = "\xffkg" },
+		"year 10000":        func(in *ReconciliationInput) { in.EvaluatedAt = time.Date(10_000, 1, 1, 0, 0, 0, 0, time.UTC) },
+		"year -1":           func(in *ReconciliationInput) { in.EvaluatedAt = time.Date(-1, 12, 31, 0, 0, 0, 0, time.UTC) },
+	} {
+		for _, version := range []string{"v1", "v2"} {
+			in := exactMatch()
+			in.RuleSetVersion = version
+			change(&in)
+			if run, err := registry.Reconcile(in); !errors.Is(err, ErrInvalidInput) || run.Status != "" {
+				t.Errorf("%s under %s: %+v, %v; want ErrInvalidInput and no run", name, version, run, err)
+			}
+		}
 	}
 }
 

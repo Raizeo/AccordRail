@@ -4,8 +4,11 @@ SHELL := /bin/bash
 GO_FILES := $(shell find services internal migrations -type f -name '*.go' -print)
 DATABASE_URL ?= postgres://accordrail:accordrail-local-only@localhost:5432/accordrail?sslmode=disable
 export DATABASE_URL
+# A count such as 20000x, or a duration such as 2m, for each fuzz target.
+FUZZTIME ?= 20000x
+FUZZ_PACKAGES := ./internal/platform/money ./internal/reconciliation
 
-.PHONY: help dev build test gofmt gofmt-check vet lint check frontend-install frontend-dev frontend-lint frontend-typecheck frontend-format-check frontend-build frontend-check db-up db-down migrate-up migrate-down compose-config shellcheck
+.PHONY: help dev build test fuzz gofmt gofmt-check vet lint check frontend-install frontend-dev frontend-lint frontend-typecheck frontend-format-check frontend-build frontend-check db-up db-down migrate-up migrate-down compose-config shellcheck
 
 help: ## Show available developer commands
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -21,6 +24,15 @@ build: ## Build API, worker, and migration binaries into bin/
 
 test: ## Run Go tests
 	go test ./...
+
+fuzz: ## Fuzz money and reconciliation for FUZZTIME per target
+	@set -euo pipefail; for package in $(FUZZ_PACKAGES); do \
+		targets="$$(go test -list '^Fuzz' $$package | grep '^Fuzz')"; \
+		for target in $$targets; do \
+			echo "$$package $$target"; \
+			go test $$package -run '^$$' -fuzz "^$$target\$$" -fuzztime $(FUZZTIME); \
+		done; \
+	done
 
 gofmt: ## Format all Go source files
 	gofmt -w $(GO_FILES)

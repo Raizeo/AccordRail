@@ -586,6 +586,8 @@ Each released rule set is a `RuleSet` registered under a fixed version, `v` foll
 
 `Replay` takes the `input` object of an encoded run and evaluates it under the version recorded there. The input and the run are encoded with `encoding/json` from structs, so field order is fixed, and the evaluation timestamp is stored in UTC. A replay request with an unknown field is rejected.
 
+Before any rule set is applied, the registry rejects text that is not valid UTF-8 and evaluation times outside the years 0 to 9999: a run stored as JSON could not keep them exactly. No recorded run can contain either, so this does not affect replay.
+
 To introduce a new version:
 
 1. Add a type implementing `RuleSet` in its own file, and register it next to the earlier versions. Keep the earlier versions registered.
