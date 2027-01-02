@@ -33,16 +33,7 @@ func run() error {
 	logger := logging.New(cfg.LogLevel)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	pool, err := database.OpenWithOptions(ctx, cfg.DatabaseURL, database.Options{
-		MaxConns:                        cfg.Database.MaxConns,
-		MinConns:                        cfg.Database.MinConns,
-		MaxConnLifetime:                 cfg.Database.MaxConnLifetime,
-		MaxConnIdleTime:                 cfg.Database.MaxConnIdleTime,
-		ConnectTimeout:                  cfg.Database.ConnectTimeout,
-		StatementTimeout:                cfg.Database.StatementTimeout,
-		LockTimeout:                     cfg.Database.LockTimeout,
-		IdleInTransactionSessionTimeout: cfg.Database.IdleInTransactionSessionTimeout,
-	})
+	pool, err := database.OpenWithOptions(ctx, cfg.DatabaseURL, cfg.DatabaseOptions())
 	if err != nil {
 		return err
 	}

@@ -1,9 +1,14 @@
 package config
 
 import (
+	"bytes"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Raizeo/AccordRail/internal/platform/database"
 )
 
 func setBaseEnv(t *testing.T) {
@@ -297,5 +302,84 @@ func TestLoadWorkerConfigOverridesAndValidation(t *testing.T) {
 				t.Fatalf("Load() error = nil for %s, want error", tc.name)
 			}
 		})
+	}
+}
+
+func TestConfigFormattingRedactsDatabasePassword(t *testing.T) {
+	const sentinel = "s3cr3t-passw0rd"
+	dsn := "postgres://user:" + sentinel + "@db.example.com:5432/app?sslmode=require"
+	cfg := Config{
+		Environment:       "test",
+		HTTPAddr:          ":8080",
+		DatabaseURL:       dsn,
+		LogLevel:          "info",
+		MetricsEnabled:    true,
+		WorkerMetricsAddr: ":9091",
+		Database:          DatabaseConfig{MaxConns: 3},
+		Worker:            WorkerConfig{BatchSize: 4},
+	}
+
+	// The exported field itself stays untouched for runtime callers.
+	if cfg.DatabaseURL != dsn {
+		t.Fatalf("DatabaseURL field = %q, want the original DSN", cfg.DatabaseURL)
+	}
+
+	formats := []string{"%s", "%v", "%+v", "%#v"}
+	for _, format := range formats {
+		out := fmt.Sprintf(format, cfg)
+		if strings.Contains(out, sentinel) {
+			t.Errorf("Sprintf(%q, cfg) leaked the database password: %s", format, out)
+		}
+		if !strings.Contains(out, "xxxxx") {
+			t.Errorf("Sprintf(%q, cfg) = %s, want masked password", format, out)
+		}
+	}
+
+	var buf bytes.Buffer
+	slog.New(slog.NewJSONHandler(&buf, nil)).Info("config", "cfg", cfg)
+	if strings.Contains(buf.String(), sentinel) {
+		t.Errorf("slog output leaked the database password: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "xxxxx") {
+		t.Errorf("slog output = %s, want masked password", buf.String())
+	}
+}
+
+func TestConfigRedactionFallback(t *testing.T) {
+	for _, dsn := range []string{"", "://not a url"} {
+		cfg := Config{DatabaseURL: dsn}
+		for _, format := range []string{"%v", "%#v"} {
+			out := fmt.Sprintf(format, cfg)
+			if !strings.Contains(out, "[REDACTED]") {
+				t.Errorf("DSN %q format %q = %s, want [REDACTED] fallback", dsn, format, out)
+			}
+		}
+	}
+}
+
+func TestDatabaseOptionsMapping(t *testing.T) {
+	cfg := Config{Database: DatabaseConfig{
+		MaxConns:                        7,
+		MinConns:                        2,
+		MaxConnLifetime:                 time.Minute,
+		MaxConnIdleTime:                 3 * time.Minute,
+		ConnectTimeout:                  4 * time.Second,
+		StatementTimeout:                5 * time.Second,
+		LockTimeout:                     6 * time.Second,
+		IdleInTransactionSessionTimeout: 7 * time.Second,
+	}}
+
+	want := database.Options{
+		MaxConns:                        7,
+		MinConns:                        2,
+		MaxConnLifetime:                 time.Minute,
+		MaxConnIdleTime:                 3 * time.Minute,
+		ConnectTimeout:                  4 * time.Second,
+		StatementTimeout:                5 * time.Second,
+		LockTimeout:                     6 * time.Second,
+		IdleInTransactionSessionTimeout: 7 * time.Second,
+	}
+	if got := cfg.DatabaseOptions(); got != want {
+		t.Errorf("DatabaseOptions() = %+v, want %+v", got, want)
 	}
 }

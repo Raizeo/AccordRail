@@ -62,7 +62,7 @@ func run(args []string, out io.Writer) error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	pool, err := database.Open(ctx, cfg.DatabaseURL)
+	pool, err := database.OpenWithOptions(ctx, cfg.DatabaseURL, cfg.DatabaseOptions())
 	if err != nil {
 		return err
 	}

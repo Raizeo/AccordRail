@@ -3,12 +3,15 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Raizeo/AccordRail/internal/platform/database"
 )
 
 const (
@@ -59,6 +62,83 @@ type Config struct {
 	WorkerMetricsAddr string
 	Database          DatabaseConfig
 	Worker            WorkerConfig
+}
+
+// redactedDatabaseURL returns DATABASE_URL with its password masked, for
+// use in formatted or logged output. It falls back to "[REDACTED]" when
+// the URL is empty or cannot be parsed, so a malformed value can never
+// leak credentials through formatting.
+func (c Config) redactedDatabaseURL() string {
+	if c.DatabaseURL == "" {
+		return "[REDACTED]"
+	}
+	parsed, err := url.Parse(c.DatabaseURL)
+	if err != nil || parsed.User == nil {
+		return "[REDACTED]"
+	}
+	return parsed.Redacted()
+}
+
+// String returns a human-readable Config with the database password
+// masked. The DatabaseURL field itself is unchanged for runtime callers
+// that need the real DSN.
+func (c Config) String() string {
+	return fmt.Sprintf(
+		"Config{Environment:%q HTTPAddr:%q DatabaseURL:%q LogLevel:%q MetricsEnabled:%t WorkerMetricsAddr:%q Database:%+v Worker:%+v}",
+		c.Environment,
+		c.HTTPAddr,
+		c.redactedDatabaseURL(),
+		c.LogLevel,
+		c.MetricsEnabled,
+		c.WorkerMetricsAddr,
+		c.Database,
+		c.Worker,
+	)
+}
+
+// GoString returns a Go-syntax Config with the database password masked.
+func (c Config) GoString() string {
+	return fmt.Sprintf(
+		"config.Config{Environment:%q, HTTPAddr:%q, DatabaseURL:%q, LogLevel:%q, MetricsEnabled:%t, WorkerMetricsAddr:%q, Database:%#v, Worker:%#v}",
+		c.Environment,
+		c.HTTPAddr,
+		c.redactedDatabaseURL(),
+		c.LogLevel,
+		c.MetricsEnabled,
+		c.WorkerMetricsAddr,
+		c.Database,
+		c.Worker,
+	)
+}
+
+// LogValue exposes Config to slog with the database password masked.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("environment", c.Environment),
+		slog.String("http_addr", c.HTTPAddr),
+		slog.String("database_url", c.redactedDatabaseURL()),
+		slog.String("log_level", c.LogLevel),
+		slog.Bool("metrics_enabled", c.MetricsEnabled),
+		slog.String("worker_metrics_addr", c.WorkerMetricsAddr),
+		slog.Any("database", c.Database),
+		slog.Any("worker", c.Worker),
+	)
+}
+
+// DatabaseOptions maps the typed database settings to pool options. All
+// services share this mapping so timeouts and pool limits are applied
+// consistently; zero values preserve driver/server defaults.
+func (c Config) DatabaseOptions() database.Options {
+	return database.Options{
+		MaxConns:                        c.Database.MaxConns,
+		MinConns:                        c.Database.MinConns,
+		MaxConnLifetime:                 c.Database.MaxConnLifetime,
+		MaxConnIdleTime:                 c.Database.MaxConnIdleTime,
+		ConnectTimeout:                  c.Database.ConnectTimeout,
+		StatementTimeout:                c.Database.StatementTimeout,
+		LockTimeout:                     c.Database.LockTimeout,
+		IdleInTransactionSessionTimeout: c.Database.IdleInTransactionSessionTimeout,
+	}
 }
 
 // Load reads environment variables and rejects invalid configuration before startup.
