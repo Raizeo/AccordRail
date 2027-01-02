@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,10 @@ import (
 
 	"github.com/Raizeo/AccordRail/internal/platform/logging"
 	"github.com/Raizeo/AccordRail/internal/platform/metrics"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 type stubPinger struct {
@@ -544,4 +549,194 @@ func TestDecodeJSON(t *testing.T) {
 			}
 		})
 	}
+}
+func TestTraceMiddlewarePropagationAndInvalidHeaders(t *testing.T) {
+	const (
+		traceID     = "4bf92f3577b34da6a3ce929d0e0e4736"
+		spanID      = "00f067aa0ba902b7"
+		traceparent = "00-" + traceID + "-" + spanID + "-01"
+		tracestate  = "vendor=value123"
+	)
+
+	t.Run("valid traceparent and tracestate", func(t *testing.T) {
+		exp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+		srv := NewServerWithTracing(stubPinger{}, tp, nil)
+		req := httptest.NewRequest(http.MethodGet, "/healthz?token=secret-query", nil)
+		req.Header.Set("traceparent", traceparent)
+		req.Header.Set("tracestate", tracestate)
+		req.Header.Set("X-Request-ID", "req-trace-1")
+		req.Header.Set("X-Organization-ID", "org-secret-uuid")
+		rec := httptest.NewRecorder()
+
+		srv.Handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if rec.Header().Get("X-Request-ID") != "req-trace-1" {
+			t.Fatalf("X-Request-ID not preserved: %q", rec.Header().Get("X-Request-ID"))
+		}
+
+		spans := exp.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("spans = %d, want 1", len(spans))
+		}
+		sp := spans[0]
+		if sp.SpanContext.TraceID().String() != traceID {
+			t.Fatalf("traceID = %s, want %s", sp.SpanContext.TraceID(), traceID)
+		}
+		if sp.Parent.SpanID().String() != spanID {
+			t.Fatalf("parent spanID = %s, want %s", sp.Parent.SpanID(), spanID)
+		}
+		if sp.SpanContext.TraceState().String() != tracestate {
+			t.Fatalf("tracestate = %q, want %q", sp.SpanContext.TraceState().String(), tracestate)
+		}
+		if sp.Name != "GET /healthz" {
+			t.Fatalf("span name = %q, want GET /healthz", sp.Name)
+		}
+
+		attrs := map[string]string{}
+		for _, kv := range sp.Attributes {
+			attrs[string(kv.Key)] = kv.Value.Emit()
+			if strings.Contains(kv.Value.Emit(), "secret-query") || strings.Contains(kv.Value.Emit(), "org-secret-uuid") || strings.Contains(kv.Value.Emit(), "req-trace-1") {
+				t.Fatalf("sensitive or high-cardinality value leaked in span attribute %s=%s", kv.Key, kv.Value.Emit())
+			}
+		}
+		if attrs["http.route"] != "/healthz" {
+			t.Fatalf("http.route = %q, want /healthz", attrs["http.route"])
+		}
+	})
+
+	t.Run("missing header creates local root span", func(t *testing.T) {
+		exp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+		srv := NewServerWithTracing(stubPinger{}, tp, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		spans := exp.GetSpans()
+		if len(spans) != 1 || spans[0].Parent.IsValid() || !spans[0].SpanContext.TraceID().IsValid() {
+			t.Fatalf("expected 1 local root span, got %#v", spans)
+		}
+	})
+
+	t.Run("invalid traceparent ignored without 400 or logging raw value", func(t *testing.T) {
+		exp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+
+		srv := NewServerWithTracing(stubPinger{}, tp, logger)
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Header.Set("traceparent", "malformed-bearer-secret-token")
+		rec := httptest.NewRecorder()
+
+		srv.Handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d (must not return 400)", rec.Code, http.StatusOK)
+		}
+		if strings.Contains(logs.String(), "malformed-bearer-secret-token") {
+			t.Fatalf("raw invalid traceparent leaked into logs: %s", logs.String())
+		}
+		if !strings.Contains(logs.String(), `"invalid_traceparent":true`) {
+			t.Fatalf("expected invalid_traceparent flag in log, got %s", logs.String())
+		}
+		spans := exp.GetSpans()
+		if len(spans) != 1 || spans[0].Parent.IsValid() {
+			t.Fatalf("expected local root span after invalid header, got %#v", spans)
+		}
+	})
+
+	t.Run("invalid tracestate dropped while keeping valid traceparent", func(t *testing.T) {
+		exp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+		srv := NewServerWithTracing(stubPinger{}, tp, nil)
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Header.Set("traceparent", traceparent)
+		req.Header.Set("tracestate", "INVALID KEY=secret")
+		rec := httptest.NewRecorder()
+
+		srv.Handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		spans := exp.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("spans = %d, want 1", len(spans))
+		}
+		if spans[0].SpanContext.TraceID().String() != traceID {
+			t.Fatalf("traceID = %s, want %s", spans[0].SpanContext.TraceID(), traceID)
+		}
+		if spans[0].SpanContext.TraceState().Len() != 0 {
+			t.Fatalf("expected invalid tracestate dropped, got %q", spans[0].SpanContext.TraceState().String())
+		}
+	})
+
+	t.Run("5xx sets safe error status without leaking details", func(t *testing.T) {
+		exp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+		srv := NewServerWithTracing(stubPinger{err: errors.New("db password=secret")}, tp, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+		}
+		spans := exp.GetSpans()
+		if len(spans) != 1 || spans[0].Status.Code != codes.Error || spans[0].Status.Description != "http_server_error" {
+			t.Fatalf("unexpected span status: %+v", spans[0].Status)
+		}
+	})
+
+	t.Run("unmatched path omits unbounded route attribute", func(t *testing.T) {
+		exp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+		srv := NewServerWithTracing(stubPinger{}, tp, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/nonexistent/org-12345", nil))
+
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusNotFound)
+		}
+		spans := exp.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("spans = %d, want 1", len(spans))
+		}
+		for _, kv := range spans[0].Attributes {
+			if kv.Key == "http.route" || strings.Contains(kv.Value.Emit(), "org-12345") {
+				t.Fatalf("unbounded path leaked in span attribute %s=%s", kv.Key, kv.Value.Emit())
+			}
+		}
+	})
+
+	t.Run("disabled noop tracer preserves behavior", func(t *testing.T) {
+		srv := NewServerWithTracing(stubPinger{}, noop.NewTracerProvider(), nil)
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Header.Set("traceparent", traceparent)
+		rec := httptest.NewRecorder()
+
+		srv.Handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+	})
 }

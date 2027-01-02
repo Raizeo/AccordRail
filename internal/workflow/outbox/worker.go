@@ -9,7 +9,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Raizeo/AccordRail/internal/platform/tracing"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+const tracerName = "github.com/Raizeo/AccordRail/internal/workflow/outbox"
 
 // Handler processes a single claimed outbox event.
 // Implementations must be idempotent because delivery is at-least-once.
@@ -118,6 +126,7 @@ type Config struct {
 	NotifyChannel       string
 	NotifyReconnectBase time.Duration
 	NotifyReconnectMax  time.Duration
+	TracerProvider      trace.TracerProvider
 }
 
 // DefaultConfig returns safe default worker timings.
@@ -150,12 +159,13 @@ type eventStore interface {
 
 // Worker claims, dispatches, and acknowledges outbox events.
 type Worker struct {
-	store         eventStore
-	registry      *Registry
-	logger        *slog.Logger
-	metrics       MetricsRecorder
-	cfg           Config
-	notifyConnect notifyConnector
+	store          eventStore
+	registry       *Registry
+	logger         *slog.Logger
+	metrics        MetricsRecorder
+	cfg            Config
+	notifyConnect  notifyConnector
+	tracerProvider trace.TracerProvider
 }
 
 // NewWorker validates configuration and constructs a Worker.
@@ -238,13 +248,21 @@ func newWorkerWithNotify(store eventStore, registry *Registry, logger *slog.Logg
 	}
 
 	return &Worker{
-		store:         store,
-		registry:      registry,
-		logger:        logger,
-		metrics:       metricsRecorder,
-		cfg:           cfg,
-		notifyConnect: connect,
+		store:          store,
+		registry:       registry,
+		logger:         logger,
+		metrics:        metricsRecorder,
+		cfg:            cfg,
+		notifyConnect:  connect,
+		tracerProvider: cfg.TracerProvider,
 	}, nil
+}
+
+func (w *Worker) tracer() trace.Tracer {
+	if w.tracerProvider != nil {
+		return w.tracerProvider.Tracer(tracerName)
+	}
+	return otel.GetTracerProvider().Tracer(tracerName)
 }
 
 // Run polls and dispatches outbox events until ctx is canceled.
@@ -356,8 +374,22 @@ func (w *Worker) Run(ctx context.Context) error {
 			limit = available
 		}
 
-		events, err := w.store.ClaimBatch(ctx, w.cfg.WorkerID, w.cfg.LeaseDuration, limit)
+		claimCtx, claimSpan := w.tracer().Start(
+			ctx,
+			"outbox.claim",
+			trace.WithSpanKind(trace.SpanKindClient),
+			trace.WithAttributes(
+				attribute.String("messaging.system", "postgresql"),
+				attribute.String("messaging.destination.name", "outbox_events"),
+				attribute.String("messaging.operation.name", "claim"),
+				attribute.Int("outbox.batch_size", limit),
+			),
+		)
+		events, err := w.store.ClaimBatch(claimCtx, w.cfg.WorkerID, w.cfg.LeaseDuration, limit)
+		claimSpanCtx := claimSpan.SpanContext()
 		if err != nil {
+			claimSpan.SetStatus(codes.Error, "claim_failed")
+			claimSpan.End()
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -369,6 +401,8 @@ func (w *Worker) Run(ctx context.Context) error {
 			continue
 		}
 		w.metrics.AddOutboxClaimed(len(events))
+		claimSpan.SetAttributes(attribute.Int("outbox.claimed_count", len(events)))
+		claimSpan.End()
 
 		if len(events) == 0 {
 			if !waitForWakeup(ctx, ticker.C, wakeup) {
@@ -380,63 +414,156 @@ func (w *Worker) Run(ctx context.Context) error {
 		for _, event := range events {
 			inFlight++
 			wg.Add(1)
-			go func(ev Event) {
+			go func(ev Event, linkCtx trace.SpanContext) {
 				defer func() {
 					slotReleased <- struct{}{}
 					wg.Done()
 				}()
-				w.processOne(handlerBaseCtx, ev)
-			}(event)
+				w.processOne(handlerBaseCtx, linkCtx, ev)
+			}(event, claimSpanCtx)
 		}
 	}
 }
 
-func (w *Worker) processOne(baseCtx context.Context, event Event) {
+func (w *Worker) processOne(baseCtx context.Context, claimSpanCtx trace.SpanContext, event Event) {
 	start := time.Now()
 	w.metrics.IncOutboxInFlight()
 	defer w.metrics.DecOutboxInFlight()
 
+	// Restore persisted W3C trace context onto baseCtx while keeping baseCtx's cancellation.
+	restoredCtx, res := tracing.ContextWithTraceContext(baseCtx, tracing.TraceContext{
+		Traceparent: event.Traceparent,
+		Tracestate:  event.Tracestate,
+	})
+	if res.InvalidTraceparent || res.InvalidTracestate {
+		w.logger.Warn("ignored invalid persisted W3C trace context",
+			"event_type", event.EventType,
+			"invalid_traceparent", res.InvalidTraceparent,
+			"invalid_tracestate", res.InvalidTracestate,
+		)
+	}
+
+	processOpts := []trace.SpanStartOption{
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "postgresql"),
+			attribute.String("messaging.destination.name", "outbox_events"),
+			attribute.String("messaging.operation.name", "process"),
+			attribute.String("outbox.event_type", event.EventType),
+			attribute.Int("outbox.attempt", event.Attempts),
+			attribute.Bool("outbox.has_parent_trace", res.HasRemoteContext),
+		),
+	}
+	if res.InvalidTraceparent || res.InvalidTracestate {
+		processOpts = append(processOpts, trace.WithAttributes(attribute.Bool("outbox.trace_header_invalid", true)))
+	}
+	if claimSpanCtx.IsValid() {
+		processOpts = append(processOpts, trace.WithLinks(trace.Link{SpanContext: claimSpanCtx}))
+	}
+
+	processCtx, processSpan := w.tracer().Start(restoredCtx, "outbox.process", processOpts...)
+	defer processSpan.End()
+
 	handler, ok := w.registry.Lookup(event.EventType)
+	handlerCtx, handlerSpan := w.tracer().Start(
+		processCtx,
+		"outbox.handler",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "postgresql"),
+			attribute.String("messaging.destination.name", "outbox_events"),
+			attribute.String("messaging.operation.name", "handle"),
+			attribute.String("outbox.event_type", event.EventType),
+			attribute.Int("outbox.attempt", event.Attempts),
+		),
+	)
 	var handleErr error
 	if !ok {
 		handleErr = fmt.Errorf("%w: %s", ErrNoHandler, event.EventType)
+		handlerSpan.SetStatus(codes.Error, "no_handler")
+		processSpan.SetStatus(codes.Error, "no_handler")
 	} else {
-		execCtx, cancel := context.WithTimeout(baseCtx, w.cfg.HandlerTimeout)
+		execCtx, cancel := context.WithTimeout(handlerCtx, w.cfg.HandlerTimeout)
 		handleErr = handler.Handle(execCtx, event)
 		cancel()
+		if handleErr != nil {
+			handlerSpan.SetStatus(codes.Error, "handler_failed")
+			processSpan.SetStatus(codes.Error, "handler_failed")
+		}
 	}
+	handlerSpan.End()
 
-	// Use a bounded background context for Ack/Fail so graceful shutdown can persist outcomes.
-	ackCtx, cancelAck := context.WithTimeout(context.Background(), 5*time.Second)
+	// Use a bounded background context for Ack/Fail so graceful shutdown can persist outcomes,
+	// while carrying forward the process span context so outcome spans remain linked in the trace.
+	outcomeBaseCtx := trace.ContextWithSpanContext(context.Background(), processSpan.SpanContext())
+	ackCtx, cancelAck := context.WithTimeout(outcomeBaseCtx, 5*time.Second)
 	defer cancelAck()
 
 	if handleErr == nil {
-		if err := w.store.Ack(ackCtx, event); err != nil {
+		spanCtx, ackSpan := w.tracer().Start(
+			ackCtx,
+			"outbox.ack",
+			trace.WithSpanKind(trace.SpanKindClient),
+			trace.WithAttributes(
+				attribute.String("messaging.system", "postgresql"),
+				attribute.String("messaging.destination.name", "outbox_events"),
+				attribute.String("messaging.operation.name", "ack"),
+				attribute.String("outbox.event_type", event.EventType),
+				attribute.Int("outbox.attempt", event.Attempts),
+			),
+		)
+		defer ackSpan.End()
+
+		if err := w.store.Ack(spanCtx, event); err != nil {
 			if errors.Is(err, ErrLeaseLost) {
+				ackSpan.SetAttributes(attribute.String("outbox.outcome", "lease_lost"))
+				ackSpan.SetStatus(codes.Error, "lease_lost")
 				w.metrics.RecordOutboxOutcome(metricOutcomeLeaseLost, time.Since(start))
 				w.logger.Warn("outbox ack skipped; lease lost", "event_id", event.ID, "worker_id", w.cfg.WorkerID, "attempts", event.Attempts)
 				return
 			}
+			ackSpan.SetAttributes(attribute.String("outbox.outcome", "error"))
+			ackSpan.SetStatus(codes.Error, "ack_failed")
 			w.metrics.RecordOutboxOutcome(metricOutcomeStoreError, time.Since(start))
 			w.logger.Error("outbox ack failed", "event_id", event.ID, "worker_id", w.cfg.WorkerID, "error", err)
 			return
 		}
+		ackSpan.SetAttributes(attribute.String("outbox.outcome", "succeeded"))
 		w.metrics.RecordOutboxOutcome(metricOutcomeSucceeded, time.Since(start))
 		return
 	}
 
+	failCtx, failSpan := w.tracer().Start(
+		ackCtx,
+		"outbox.failure",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "postgresql"),
+			attribute.String("messaging.destination.name", "outbox_events"),
+			attribute.String("messaging.operation.name", "failure"),
+			attribute.String("outbox.event_type", event.EventType),
+			attribute.Int("outbox.attempt", event.Attempts),
+		),
+	)
+	defer failSpan.End()
+
 	nextAttemptAt := time.Now().UTC().Add(w.cfg.Retry.NextDelay(event.Attempts))
-	status, err := w.store.Fail(ackCtx, event, handleErr, nextAttemptAt)
+	status, err := w.store.Fail(failCtx, event, handleErr, nextAttemptAt)
 	if err != nil {
 		if errors.Is(err, ErrLeaseLost) {
+			failSpan.SetAttributes(attribute.String("outbox.outcome", "lease_lost"))
+			failSpan.SetStatus(codes.Error, "lease_lost")
 			w.metrics.RecordOutboxOutcome(metricOutcomeLeaseLost, time.Since(start))
 			w.logger.Warn("outbox fail update skipped; lease lost", "event_id", event.ID, "worker_id", w.cfg.WorkerID, "attempts", event.Attempts)
 			return
 		}
+		failSpan.SetAttributes(attribute.String("outbox.outcome", "error"))
+		failSpan.SetStatus(codes.Error, "fail_update_failed")
 		w.metrics.RecordOutboxOutcome(metricOutcomeStoreError, time.Since(start))
 		w.logger.Error("outbox fail update failed", "event_id", event.ID, "worker_id", w.cfg.WorkerID, "error", err)
 		return
 	}
+	failSpan.SetAttributes(attribute.String("outbox.outcome", string(status)))
 
 	outcome := metricOutcomeFailed
 	if status == StatusDeadLetter {

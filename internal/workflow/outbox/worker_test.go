@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 type fakeEventStore struct {
@@ -410,7 +412,7 @@ func TestWorkerMetricsOutcomes(t *testing.T) {
 				t.Fatalf("newWorker() error = %v", err)
 			}
 
-			w.processOne(context.Background(), store.events[0])
+			w.processOne(context.Background(), trace.SpanContext{}, store.events[0])
 
 			rec.mu.Lock()
 			defer rec.mu.Unlock()

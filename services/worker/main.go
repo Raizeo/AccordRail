@@ -15,6 +15,7 @@ import (
 	"github.com/Raizeo/AccordRail/internal/platform/database"
 	"github.com/Raizeo/AccordRail/internal/platform/logging"
 	"github.com/Raizeo/AccordRail/internal/platform/metrics"
+	"github.com/Raizeo/AccordRail/internal/platform/tracing/otelsetup"
 	"github.com/Raizeo/AccordRail/internal/workflow/outbox"
 )
 
@@ -33,6 +34,18 @@ func run() error {
 	logger := logging.New(cfg.LogLevel)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	telemetry, err := otelsetup.Setup(ctx, cfg.Tracing, "accordrail-worker", cfg.Environment, logger)
+	if err != nil {
+		logger.Warn("failed to initialize OpenTelemetry tracing; continuing with no-op tracer", "error", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := telemetry.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("failed to flush OpenTelemetry traces during shutdown", "error", err)
+		}
+	}()
+
 	pool, err := database.OpenWithOptions(ctx, cfg.DatabaseURL, database.Options{
 		MaxConns:                        cfg.Database.MaxConns,
 		MinConns:                        cfg.Database.MinConns,
@@ -62,13 +75,12 @@ func run() error {
 	workerCfg.ShutdownGrace = cfg.Worker.ShutdownGrace
 	workerCfg.Retry.BaseDelay = cfg.Worker.RetryBaseDelay
 	workerCfg.Retry.MaxDelay = cfg.Worker.RetryMaxDelay
-
 	var metricsRegistry *metrics.Registry
 	if cfg.MetricsEnabled {
 		metricsRegistry = metrics.NewRegistry()
 		workerCfg.Metrics = metricsRegistry
 	}
-
+	workerCfg.TracerProvider = telemetry.TracerProvider
 	worker, err := outbox.NewWorker(store, registry, logger, workerCfg)
 	if err != nil {
 		return err
