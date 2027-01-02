@@ -1,11 +1,12 @@
 package outbox
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -208,7 +209,14 @@ func TestReplayDeadLetterEligibilityAuditAndConcurrency(t *testing.T) {
 	if replayed.IdempotencyKey != idemKey {
 		t.Fatalf("replayed.IdempotencyKey = %q, want %q", replayed.IdempotencyKey, idemKey)
 	}
-	if !bytes.Equal(bytes.ReplaceAll(replayed.Payload, []byte(" "), nil), []byte(payload)) {
+	var gotPayload, wantPayload map[string]any
+	if err := json.Unmarshal(replayed.Payload, &gotPayload); err != nil {
+		t.Fatalf("unmarshal replayed.Payload: %v", err)
+	}
+	if err := json.Unmarshal([]byte(payload), &wantPayload); err != nil {
+		t.Fatalf("unmarshal want payload: %v", err)
+	}
+	if !reflect.DeepEqual(gotPayload, wantPayload) {
 		t.Fatalf("replayed.Payload = %s, want %s", replayed.Payload, payload)
 	}
 	if replayed.Status != StatusPending || replayed.Attempts != 0 || replayed.LockedAt != nil || replayed.LockedBy != nil || replayed.LastError != nil {

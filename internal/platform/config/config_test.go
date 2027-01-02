@@ -299,3 +299,79 @@ func TestLoadWorkerConfigOverridesAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadTracingDefaultsAndValidConfig(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/accordrail")
+	t.Setenv("OTEL_TRACING_ENABLED", "")
+	t.Setenv("OTEL_SDK_DISABLED", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_TRACES_SAMPLER_ARG", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Tracing.Enabled {
+		t.Fatal("Tracing.Enabled = true by default, want false")
+	}
+	if cfg.Tracing.SampleRatio != 1.0 {
+		t.Fatalf("Tracing.SampleRatio = %v, want 1.0", cfg.Tracing.SampleRatio)
+	}
+
+	t.Setenv("OTEL_TRACING_ENABLED", "true")
+	t.Setenv("OTEL_SERVICE_NAME", "custom-svc")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+	t.Setenv("OTEL_TRACES_SAMPLER_ARG", "0.25")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() valid tracing error = %v", err)
+	}
+	if !cfg.Tracing.Enabled || cfg.Tracing.ServiceName != "custom-svc" || cfg.Tracing.OTLPEndpoint != "http://localhost:4318" || cfg.Tracing.SampleRatio != 0.25 {
+		t.Fatalf("Load() tracing = %#v, unexpected values", cfg.Tracing)
+	}
+
+	// OTEL_SDK_DISABLED=true overrides OTEL_TRACING_ENABLED=true.
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() SDK disabled error = %v", err)
+	}
+	if cfg.Tracing.Enabled {
+		t.Fatal("Tracing.Enabled = true when OTEL_SDK_DISABLED=true, want false")
+	}
+}
+
+func TestLoadRejectsInvalidTracingConfig(t *testing.T) {
+	tests := []struct {
+		name     string
+		enabled  string
+		disabled string
+		endpoint string
+		ratio    string
+	}{
+		{name: "invalid enabled bool", enabled: "maybe"},
+		{name: "invalid sdk disabled bool", disabled: "nope"},
+		{name: "grpc scheme rejected", endpoint: "grpc://localhost:4317"},
+		{name: "missing host", endpoint: "http://"},
+		{name: "embedded credentials rejected", endpoint: "https://user:secret@otel.example.com:4318"},
+		{name: "ratio negative", ratio: "-0.1"},
+		{name: "ratio above one", ratio: "1.5"},
+		{name: "ratio NaN", ratio: "NaN"},
+		{name: "ratio Inf", ratio: "Inf"},
+		{name: "ratio non-numeric", ratio: "half"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/accordrail")
+			t.Setenv("OTEL_TRACING_ENABLED", tc.enabled)
+			t.Setenv("OTEL_SDK_DISABLED", tc.disabled)
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.endpoint)
+			t.Setenv("OTEL_TRACES_SAMPLER_ARG", tc.ratio)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() error = nil for %s, want error", tc.name)
+			}
+		})
+	}
+}

@@ -751,3 +751,111 @@ func TestEnqueueMultiWriteRollbackOnConflictAndSQLFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestTraceContextPersistenceAndConstraints(t *testing.T) {
+	pool := openIntegrationPool(t)
+	store := NewStore(pool)
+	ctx := context.Background()
+
+	const (
+		validTP1 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+		validTP2 = "00-11111111111111111111111111111111-2222222222222222-01"
+		validTS  = "vendor=value1"
+	)
+
+	idemKey := uniqueKey("trace-persist")
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	id, inserted, err := store.Enqueue(ctx, tx, NewEvent{
+		EventType:      "test.trace",
+		AggregateType:  "test",
+		AggregateID:    "agg-trace",
+		IdempotencyKey: idemKey,
+		Payload:        json.RawMessage(`{"k":"v"}`),
+		Traceparent:    validTP1,
+		Tracestate:     validTS,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("Enqueue() = (%q, %v, %v), want inserted=true", id, inserted, err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM outbox_events WHERE id = $1`, id)
+	})
+
+	// Retry with a different traceparent must NOT cause ErrIdempotencyConflict.
+	id2, inserted2, err := store.Enqueue(ctx, tx, NewEvent{
+		EventType:      "test.trace",
+		AggregateType:  "test",
+		AggregateID:    "agg-trace",
+		IdempotencyKey: idemKey,
+		Payload:        json.RawMessage(`{"k":"v"}`),
+		Traceparent:    validTP2,
+	})
+	if err != nil || inserted2 || id2 != id {
+		t.Fatalf("retry Enqueue() = (%q, %v, %v), want (%q, false, nil)", id2, inserted2, err, id)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+
+	batch, err := store.ClaimBatch(ctx, "worker-trace", 30*time.Second, 10)
+	if err != nil {
+		t.Fatalf("ClaimBatch() error = %v", err)
+	}
+	var claimed *Event
+	for i := range batch {
+		if batch[i].ID == id {
+			claimed = &batch[i]
+			break
+		}
+	}
+	if claimed == nil {
+		t.Fatalf("expected event %s to be claimed", id)
+	}
+	if claimed.Traceparent != validTP1 || claimed.Tracestate != validTS {
+		t.Fatalf("claimed trace = %q / %q, want %q / %q", claimed.Traceparent, claimed.Tracestate, validTP1, validTS)
+	}
+	_ = store.Ack(ctx, *claimed)
+
+	// Invalid traceparent passed to Enqueue is dropped safely and persisted as NULL.
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() 2 error = %v", err)
+	}
+	badID, _, err := store.Enqueue(ctx, tx2, NewEvent{
+		EventType:      "test.trace.bad",
+		AggregateType:  "test",
+		AggregateID:    "agg-trace-bad",
+		IdempotencyKey: uniqueKey("trace-bad"),
+		Payload:        json.RawMessage(`{}`),
+		Traceparent:    "malformed",
+		Tracestate:     validTS,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue() invalid trace should not fail: %v", err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatalf("Commit() 2 error = %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM outbox_events WHERE id = $1`, badID)
+	})
+	var storedTP, storedTS *string
+	if err := pool.QueryRow(ctx, `SELECT traceparent, tracestate FROM outbox_events WHERE id = $1`, badID).Scan(&storedTP, &storedTS); err != nil {
+		t.Fatalf("query stored trace error = %v", err)
+	}
+	if storedTP != nil || storedTS != nil {
+		t.Fatalf("expected NULL trace columns for invalid input, got %v / %v", storedTP, storedTS)
+	}
+
+	// Database CHECK constraint rejects malformed traceparent on direct SQL insert.
+	_, err = pool.Exec(ctx, `
+		INSERT INTO outbox_events (event_type, aggregate_type, aggregate_id, idempotency_key, payload, traceparent)
+		VALUES ('test.bad', 'test', 'agg', $1, '{}'::jsonb, '00-00000000000000000000000000000000-00f067aa0ba902b7-01')
+	`, uniqueKey("sql-check"))
+	if err == nil {
+		t.Fatal("expected CHECK constraint error for zero trace ID")
+	}
+}

@@ -3,6 +3,7 @@ package outbox
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Raizeo/AccordRail/internal/audit"
+	"github.com/Raizeo/AccordRail/internal/platform/tracing"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -26,6 +28,9 @@ const (
 )
 
 // NewEvent defines an event to be enqueued inside an existing database transaction.
+// Traceparent and Tracestate are optional W3C Trace Context fields; when both are
+// empty, Enqueue captures valid trace context from ctx if present. Invalid values
+// are safely dropped and stored as NULL without failing the transaction.
 type NewEvent struct {
 	OrganizationID *string
 	EventType      string
@@ -34,6 +39,8 @@ type NewEvent struct {
 	IdempotencyKey string
 	Payload        json.RawMessage
 	MaxAttempts    int
+	Traceparent    string
+	Tracestate     string
 }
 
 // Event represents a persisted outbox event row.
@@ -45,6 +52,8 @@ type Event struct {
 	AggregateID    string
 	IdempotencyKey string
 	Payload        json.RawMessage
+	Traceparent    string
+	Tracestate     string
 	Status         Status
 	Attempts       int
 	MaxAttempts    int
@@ -98,7 +107,10 @@ func validateNewEvent(event NewEvent) error {
 // If an event with the same idempotency_key already exists with matching
 // organization_id, event_type, aggregate_type, aggregate_id, and payload,
 // Enqueue returns (existingID, false, nil). If any of those fields differ,
-// Enqueue returns ErrIdempotencyConflict.
+// Enqueue returns ErrIdempotencyConflict. Trace context fields (traceparent,
+// tracestate) are intentionally excluded from idempotency equality so retries
+// carrying new trace IDs do not cause false conflicts; the original persisted
+// trace context is preserved.
 func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string, bool, error) {
 	if tx == nil {
 		return "", false, errors.New("outbox enqueue requires a non-nil transaction")
@@ -111,6 +123,8 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string,
 		maxAttempts = defaultMaxAttempts
 	}
 
+	tc := resolveTraceContextForEnqueue(ctx, event)
+
 	const insertSQL = `
 		INSERT INTO outbox_events (
 			organization_id,
@@ -119,9 +133,11 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string,
 			aggregate_id,
 			idempotency_key,
 			payload,
-			max_attempts
+			max_attempts,
+			traceparent,
+			tracestate
 		)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
 		ON CONFLICT (idempotency_key) DO NOTHING
 		RETURNING id
 	`
@@ -153,6 +169,8 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string,
 			event.IdempotencyKey,
 			string(event.Payload),
 			maxAttempts,
+			nullableString(tc.Traceparent),
+			nullableString(tc.Tracestate),
 		).Scan(&id)
 		if err == nil {
 			return id, true, nil
@@ -349,7 +367,7 @@ func (s *Store) claimBatch(ctx context.Context, workerID string, leaseDuration t
 		WHERE e.id = candidates.id
 		RETURNING
 			e.id, e.organization_id, e.event_type, e.aggregate_type, e.aggregate_id,
-			e.idempotency_key, e.payload, e.status, e.attempts, e.max_attempts,
+			e.idempotency_key, e.payload, e.traceparent, e.tracestate, e.status, e.attempts, e.max_attempts,
 			e.next_attempt_at, e.locked_at, e.locked_by, e.last_error, e.created_at, e.processed_at
 	`
 
@@ -396,7 +414,7 @@ func (s *Store) claimBatch(ctx context.Context, workerID string, leaseDuration t
 			WHERE e.id = candidates.id
 			RETURNING
 				e.id, e.organization_id, e.event_type, e.aggregate_type, e.aggregate_id,
-				e.idempotency_key, e.payload, e.status, e.attempts, e.max_attempts,
+				e.idempotency_key, e.payload, e.traceparent, e.tracestate, e.status, e.attempts, e.max_attempts,
 				e.next_attempt_at, e.locked_at, e.locked_by, e.last_error, e.created_at, e.processed_at
 		`
 		due, err := scanEvents(tx.Query(ctx, claimDueSQL, remaining, workerID))
@@ -722,6 +740,7 @@ func scanEvents(rows pgx.Rows, err error) ([]Event, error) {
 	var events []Event
 	for rows.Next() {
 		var e Event
+		var traceparent, tracestate sql.NullString
 		if err := rows.Scan(
 			&e.ID,
 			&e.OrganizationID,
@@ -730,6 +749,8 @@ func scanEvents(rows pgx.Rows, err error) ([]Event, error) {
 			&e.AggregateID,
 			&e.IdempotencyKey,
 			&e.Payload,
+			&traceparent,
+			&tracestate,
 			&e.Status,
 			&e.Attempts,
 			&e.MaxAttempts,
@@ -742,10 +763,31 @@ func scanEvents(rows pgx.Rows, err error) ([]Event, error) {
 		); err != nil {
 			return nil, err
 		}
+		if traceparent.Valid {
+			e.Traceparent = traceparent.String
+		}
+		if tracestate.Valid {
+			e.Tracestate = tracestate.String
+		}
 		events = append(events, e)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return events, nil
+}
+
+func resolveTraceContextForEnqueue(ctx context.Context, event NewEvent) tracing.TraceContext {
+	if event.Traceparent != "" || event.Tracestate != "" {
+		tc, _ := tracing.SanitizeTraceContext(event.Traceparent, event.Tracestate)
+		return tc
+	}
+	return tracing.FromContext(ctx)
+}
+
+func nullableString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }

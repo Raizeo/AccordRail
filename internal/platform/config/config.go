@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -49,6 +50,15 @@ type WorkerConfig struct {
 	RetryMaxDelay  time.Duration
 }
 
+// TracingConfig controls optional OpenTelemetry trace export.
+// Tracing is disabled by default so startup does not require a collector.
+type TracingConfig struct {
+	Enabled      bool
+	ServiceName  string
+	OTLPEndpoint string
+	SampleRatio  float64
+}
+
 // Config contains runtime settings shared by the API and worker.
 type Config struct {
 	Environment       string
@@ -59,6 +69,7 @@ type Config struct {
 	WorkerMetricsAddr string
 	Database          DatabaseConfig
 	Worker            WorkerConfig
+	Tracing           TracingConfig
 }
 
 // Load reads environment variables and rejects invalid configuration before startup.
@@ -75,6 +86,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	tracingCfg, err := loadTracingConfig()
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := Config{
 		Environment:       value("ACCORDRAIL_ENV", "development"),
 		HTTPAddr:          value("HTTP_ADDR", ":8080"),
@@ -84,6 +99,7 @@ func Load() (Config, error) {
 		WorkerMetricsAddr: value("WORKER_METRICS_ADDR", ":9091"),
 		Database:          dbCfg,
 		Worker:            workerCfg,
+		Tracing:           tracingCfg,
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("DATABASE_URL is required")
@@ -332,4 +348,48 @@ func value(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func loadTracingConfig() (TracingConfig, error) {
+	cfg := TracingConfig{
+		Enabled:      false,
+		ServiceName:  strings.TrimSpace(os.Getenv("OTEL_SERVICE_NAME")),
+		OTLPEndpoint: strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
+		SampleRatio:  1.0,
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("OTEL_TRACING_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return TracingConfig{}, errors.New("OTEL_TRACING_ENABLED must be a boolean")
+		}
+		cfg.Enabled = enabled
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("OTEL_SDK_DISABLED")); raw != "" {
+		disabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return TracingConfig{}, errors.New("OTEL_SDK_DISABLED must be a boolean")
+		}
+		if disabled {
+			cfg.Enabled = false
+		}
+	}
+
+	if cfg.OTLPEndpoint != "" {
+		parsed, err := url.Parse(cfg.OTLPEndpoint)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
+			return TracingConfig{}, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http or https URL without embedded credentials")
+		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("OTEL_TRACES_SAMPLER_ARG")); raw != "" {
+		ratio, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 || ratio > 1 {
+			return TracingConfig{}, errors.New("OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1")
+		}
+		cfg.SampleRatio = ratio
+	}
+
+	return cfg, nil
 }
