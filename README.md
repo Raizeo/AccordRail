@@ -5,7 +5,7 @@ API-first commercial transaction infrastructure connecting signed business agree
 <p>
   <a href="https://accordrael.vercel.app/"><img src="https://img.shields.io/badge/Live_Demo-accordrael.vercel.app-0b7a6f?style=flat" alt="Live Demo" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/Go-1.26.8-00ADD8?logo=go&logoColor=white" alt="Go 1.26.8" />
+  <img src="https://img.shields.io/badge/Go-1.26.12-00ADD8?logo=go&logoColor=white" alt="Go 1.26.12" />
   <img src="https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white" alt="Next.js 16" />
   <img src="https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL 17" />
   <a href="https://github.com/Raizeo/AccordRail/labels/SWOC-2027"><img src="https://img.shields.io/badge/SWoC-2027-1d76db" alt="SWoC 2027" /></a>
@@ -116,7 +116,7 @@ AccordRail is structured as a **modular monolith** ([ADR 0001](docs/decisions/00
 
 | Layer | Technology |
 | --- | --- |
-| Backend language | Go `1.26.8` (single module in `go.mod`) |
+| Backend language | Go `1.26.12` (single module in `go.mod`) |
 | Database driver | `github.com/jackc/pgx/v5` |
 | Database | PostgreSQL `17-alpine` (local Docker Compose) |
 | Object storage (planned use) | MinIO (S3-compatible API) |
@@ -160,7 +160,7 @@ AccordRail is structured as a **modular monolith** ([ADR 0001](docs/decisions/00
 
 ### Prerequisites
 
-- **Go** `1.26.8` (declared in `go.mod`)
+- **Go** `1.26.12` (declared in `go.mod`)
 - **Node.js** `20+` and **npm**
 - **Docker Engine** with **Docker Compose v2** (for PostgreSQL & MinIO)
 - **Make** and **Bash**

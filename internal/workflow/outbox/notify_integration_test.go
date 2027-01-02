@@ -166,8 +166,23 @@ func TestOutboxNotifyMigrationDownDropsTriggerAndFunction(t *testing.T) {
 		t.Fatalf("expected trigger trg_outbox_events_notify to exist after Up, got count=%d", triggerCount)
 	}
 
-	if err := migrations.Down(ctx, pool); err != nil {
-		t.Fatalf("migrations.Down() error = %v", err)
+	// Roll back through later migrations before checking the notification rollback.
+	const target = "0005_outbox_notify.up.sql"
+	var applied bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM accordrail_schema_migrations WHERE version = $1)`, target).Scan(&applied); err != nil || !applied {
+		t.Fatalf("target migration %s not applied: %v", target, err)
+	}
+	for {
+		var latest string
+		if err := pool.QueryRow(ctx, `SELECT version FROM accordrail_schema_migrations ORDER BY version DESC LIMIT 1`).Scan(&latest); err != nil {
+			t.Fatalf("read latest migration: %v", err)
+		}
+		if err := migrations.Down(ctx, pool); err != nil {
+			t.Fatalf("migrations.Down() error = %v", err)
+		}
+		if latest == target {
+			break
+		}
 	}
 
 	if err := pool.QueryRow(ctx, `

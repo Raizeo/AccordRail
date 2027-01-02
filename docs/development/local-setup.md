@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Go 1.26.8 as declared by `go.mod`.
+- Go 1.26.12 as declared by `go.mod`.
 - Node.js 20+ and npm.
 - Docker Engine with Docker Compose v2.
 - Make and Bash. `make dev` runs Bash and starts all three processes.
@@ -36,7 +36,7 @@ Run `make help`. `make check` runs backend format, test, and vet checks. `make b
 
 ## Production container images
 
-The repository provides a shared multi-stage [Dockerfile](../../Dockerfile) using Go `1.26.8` (matching `go.mod`) and `gcr.io/distroless/static-debian12:nonroot` runtime images with three targets: `api`, `worker`, and `migrate`.
+The repository provides a shared multi-stage [Dockerfile](../../Dockerfile) using Go `1.26.12` (matching `go.mod`) and `gcr.io/distroless/static-debian12:nonroot` runtime images with three targets: `api`, `worker`, and `migrate`.
 
 Build all three images from the repository root:
 

@@ -29,7 +29,7 @@ If you are participating in **Social Winter of Code (SWoC) 2027**, welcome — j
 
 ### Prerequisites
 
-- Go `1.26.8` (declared in `go.mod`)
+- Go `1.26.12` (declared in `go.mod`)
 - Node.js `20+` and npm
 - Docker Engine with Docker Compose v2 (needed for PostgreSQL and MinIO)
 - Make and Bash

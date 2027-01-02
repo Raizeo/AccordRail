@@ -382,8 +382,24 @@ func TestMigrationRollbackRemovesConsumerInbox(t *testing.T) {
 		t.Fatal("expected consumer_inbox to exist after migrations.Up()")
 	}
 
-	if err := migrations.Down(ctx, scopedPool); err != nil {
-		t.Fatalf("migrations.Down() error = %v", err)
+	// Later migrations may have been added since the inbox migration.
+	// Roll back in ledger order until the migration under test is removed.
+	const target = "0006_consumer_inbox.up.sql"
+	var applied bool
+	if err := scopedPool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM accordrail_schema_migrations WHERE version = $1)`, target).Scan(&applied); err != nil || !applied {
+		t.Fatalf("target migration %s not applied: %v", target, err)
+	}
+	for {
+		var latest string
+		if err := scopedPool.QueryRow(ctx, `SELECT version FROM accordrail_schema_migrations ORDER BY version DESC LIMIT 1`).Scan(&latest); err != nil {
+			t.Fatalf("read latest migration: %v", err)
+		}
+		if err := migrations.Down(ctx, scopedPool); err != nil {
+			t.Fatalf("migrations.Down() error = %v", err)
+		}
+		if latest == target {
+			break
+		}
 	}
 
 	if err := scopedPool.QueryRow(ctx, `SELECT to_regclass('consumer_inbox') IS NOT NULL`).Scan(&exists); err != nil {
