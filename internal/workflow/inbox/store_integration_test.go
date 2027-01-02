@@ -382,8 +382,17 @@ func TestMigrationRollbackRemovesConsumerInbox(t *testing.T) {
 		t.Fatal("expected consumer_inbox to exist after migrations.Up()")
 	}
 
-	if err := migrations.Down(ctx, scopedPool); err != nil {
-		t.Fatalf("migrations.Down() error = %v", err)
+	for {
+		var applied bool
+		if err := scopedPool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM accordrail_schema_migrations WHERE version = '0006_consumer_inbox.up.sql')`).Scan(&applied); err != nil {
+			t.Fatalf("check 0006_consumer_inbox applied: %v", err)
+		}
+		if !applied {
+			break
+		}
+		if err := migrations.Down(ctx, scopedPool); err != nil {
+			t.Fatalf("migrations.Down() error = %v", err)
+		}
 	}
 
 	if err := scopedPool.QueryRow(ctx, `SELECT to_regclass('consumer_inbox') IS NOT NULL`).Scan(&exists); err != nil {

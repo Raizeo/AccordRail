@@ -166,8 +166,17 @@ func TestOutboxNotifyMigrationDownDropsTriggerAndFunction(t *testing.T) {
 		t.Fatalf("expected trigger trg_outbox_events_notify to exist after Up, got count=%d", triggerCount)
 	}
 
-	if err := migrations.Down(ctx, pool); err != nil {
-		t.Fatalf("migrations.Down() error = %v", err)
+	for {
+		var applied bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM accordrail_schema_migrations WHERE version = '0005_outbox_notify.up.sql')`).Scan(&applied); err != nil {
+			t.Fatalf("check 0005_outbox_notify applied: %v", err)
+		}
+		if !applied {
+			break
+		}
+		if err := migrations.Down(ctx, pool); err != nil {
+			t.Fatalf("migrations.Down() error = %v", err)
+		}
 	}
 
 	if err := pool.QueryRow(ctx, `
