@@ -357,16 +357,26 @@ func backfillChecksums(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) (int
 
 // Up verifies already-applied migration checksums, then applies each unapplied,
 // ordered SQL migration in its own transaction while recording its SHA-256 checksum.
+// Files that start with "-- accordrail:no-transaction" run outside a transaction instead.
 func Up(ctx context.Context, pool *pgxpool.Pool) error {
 	return up(ctx, pool, files, nil)
 }
 
 func up(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, hook func(migrationStage, string) error) error {
-	if err := ensureLedger(ctx, pool); err != nil {
-		return err
-	}
 	embedded, err := loadUpMigrations(fsys)
 	if err != nil {
+		return err
+	}
+	// Check every file first, so a mistake in a later one stops the run before any SQL.
+	noTransaction := make(map[string]bool, len(embedded))
+	for _, m := range embedded {
+		directives, err := parseMigrationDirectives(m.body)
+		if err != nil {
+			return fmt.Errorf("migration %s: %w", m.version, err)
+		}
+		noTransaction[m.version] = directives.noTransaction
+	}
+	if err := ensureLedger(ctx, pool); err != nil {
 		return err
 	}
 	applied, err := readLedgerReadOnly(ctx, pool)
@@ -377,6 +387,12 @@ func up(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, hook func(migration
 		return err
 	}
 	for _, m := range embedded {
+		if noTransaction[m.version] {
+			if err := upOutsideTransaction(ctx, pool, m, hook); err != nil {
+				return fmt.Errorf("apply migration %s: %w", m.version, err)
+			}
+			continue
+		}
 		tx, err := pool.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("begin migration %s: %w", m.version, err)
@@ -428,6 +444,16 @@ func down(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, hook func(migrati
 	body, err := fs.ReadFile(fsys, downName)
 	if err != nil {
 		return fmt.Errorf("migration %s has no down migration: %w", version, err)
+	}
+	directives, err := parseMigrationDirectives(body)
+	if err != nil {
+		return fmt.Errorf("migration %s: %w", downName, err)
+	}
+	if directives.noTransaction {
+		if err := downOutsideTransaction(ctx, pool, version, body, hook); err != nil {
+			return fmt.Errorf("rollback migration %s: %w", version, err)
+		}
+		return nil
 	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
