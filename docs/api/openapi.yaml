@@ -1,16 +1,303 @@
 openapi: 3.1.0
 info:
-  title: AccordRail operational API
-  version: 0.1.0
-  description: HTTP liveness and dependency readiness probes.
+  title: AccordRail API
+  version: 0.2.0
+  description: >-
+    HTTP liveness and dependency readiness probes, and the first /api/v1 routes
+    for agreements and reconciliation runs. The /api/v1 routes answer 401 unless
+    the deployment configures an Authenticator.
 components:
+  securitySchemes:
+    DeploymentCredential:
+      type: http
+      scheme: bearer
+      description: >-
+        The credential is defined by the Authenticator the deployment plugs in;
+        none ships with AccordRail. Bearer is a placeholder for that choice.
   schemas:
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          additionalProperties: false
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            request_id:
+              $ref: '#/components/schemas/RequestID'
+    Money:
+      type: object
+      required: [amount, currency]
+      additionalProperties: false
+      properties:
+        amount:
+          type: string
+          description: Exact decimal with at most the currency's minor-unit digits.
+          pattern: '^-?[0-9]+(\.[0-9]+)?$'
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+    RecordedMoney:
+      type: object
+      required: [minor_units, currency]
+      additionalProperties: false
+      properties:
+        minor_units:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+    InputMoney:
+      description: Either form is accepted in reconciliation requests. Responses use Money.
+      oneOf:
+        - $ref: '#/components/schemas/Money'
+        - $ref: '#/components/schemas/RecordedMoney'
+    LineItem:
+      type: object
+      required: [line_id, description, quantity, unit, unit_price]
+      additionalProperties: false
+      properties:
+        line_id:
+          type: string
+          minLength: 1
+        description:
+          type: string
+          minLength: 1
+        quantity:
+          type: integer
+          format: int64
+          minimum: 1
+        unit:
+          type: string
+          minLength: 1
+        unit_price:
+          $ref: '#/components/schemas/Money'
+        delivery_deadline:
+          type: string
+          format: date-time
+    Terms:
+      type: object
+      required: [currency, acceptance_criteria, payment_term_days, line_items]
+      additionalProperties: false
+      properties:
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        acceptance_criteria:
+          type: string
+          minLength: 1
+        payment_term_days:
+          type: integer
+          format: int64
+          minimum: 0
+        line_items:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/LineItem'
+    CreateAgreement:
+      type: object
+      required: [buyer_org_id, supplier_org_id, effective_at, terms]
+      additionalProperties: false
+      properties:
+        buyer_org_id:
+          type: string
+          description: Buyer or supplier must be the caller's organization.
+        supplier_org_id:
+          type: string
+        effective_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        terms:
+          $ref: '#/components/schemas/Terms'
+    Agreement:
+      type: object
+      required: [id, buyer_org_id, supplier_org_id, status, revision, current_version, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+        buyer_org_id:
+          type: string
+        supplier_org_id:
+          type: string
+        status:
+          type: string
+          enum: [draft, proposed, active, expired, terminated]
+        revision:
+          type: integer
+        current_version:
+          type: object
+          required: [version_number, effective_at, terms]
+          additionalProperties: false
+          properties:
+            version_number:
+              type: integer
+              format: int64
+            effective_at:
+              type: string
+              format: date-time
+            expires_at:
+              type: string
+              format: date-time
+            terms:
+              $ref: '#/components/schemas/Terms'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    ReconciliationInput:
+      type: object
+      required:
+        - transaction_id
+        - agreement_version_id
+        - rule_set_version
+        - evaluated_at
+        - unit
+        - contracted_quantity
+        - contract_unit_price
+        - delivered_quantity
+        - accepted_quantity
+        - invoiced_quantity
+        - invoiced_unit_price
+        - invoiced_subtotal
+        - invoiced_tax
+        - invoiced_total
+      additionalProperties: false
+      properties:
+        transaction_id: {type: string, minLength: 1}
+        agreement_version_id: {type: string, minLength: 1}
+        invoice_id: {type: string}
+        rule_set_version: {type: string, enum: [v1]}
+        evaluated_at: {type: string, format: date-time, description: Must be UTC.}
+        unit: {type: string, minLength: 1}
+        contracted_quantity: {type: integer, format: int64, minimum: 0}
+        contract_unit_price: {$ref: '#/components/schemas/InputMoney'}
+        delivered_quantity: {type: integer, format: int64, minimum: 0}
+        accepted_quantity: {type: integer, format: int64, minimum: 0}
+        invoiced_quantity: {type: integer, format: int64, minimum: 0}
+        invoiced_unit_price: {$ref: '#/components/schemas/InputMoney'}
+        invoiced_subtotal: {$ref: '#/components/schemas/InputMoney'}
+        invoiced_tax: {$ref: '#/components/schemas/InputMoney'}
+        invoiced_total: {$ref: '#/components/schemas/InputMoney'}
+    ReconciliationRun:
+      type: object
+      required: [id, status, initiated_by, created_at, input, discrepancies]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [matched, partially_reconciled, discrepancy_detected]
+        initiated_by:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        input:
+          $ref: '#/components/schemas/ReconciliationInput'
+        discrepancies:
+          type: array
+          items:
+            type: object
+            required: [category, expected, actual, unit_or_currency, explanation]
+            additionalProperties: false
+            properties:
+              category: {type: string}
+              expected: {type: string}
+              actual: {type: string}
+              difference: {type: string}
+              unit_or_currency: {type: string}
+              explanation: {type: string}
     RequestID:
       type: string
       minLength: 1
       maxLength: 128
       pattern: '^[A-Za-z0-9._:-]+$'
+  responses:
+    BadRequest:
+      description: >-
+        invalid_request (missing or long Idempotency-Key, or a rejected value) or
+        invalid_json (malformed body or unknown field).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: No verified credential, or no Authenticator is configured.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: >-
+        The caller lacks the permission or, when creating an agreement, their
+        organization is neither buyer nor supplier.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: No such resource for the caller's organization.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: >-
+        idempotency_conflict (the key was used with a different request) or
+        request_in_progress.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    PayloadTooLarge:
+      description: Body exceeds 1 MiB.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    UnsupportedMediaType:
+      description: Content-Type is not application/json.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: internal_error. No internal detail is returned.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
   parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+    ResourceID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
     RequestID:
       name: X-Request-ID
       in: header
@@ -103,3 +390,135 @@ paths:
                     const: not_ready
               example:
                 status: not_ready
+  /api/v1/agreements:
+    post:
+      operationId: createAgreement
+      summary: Create a draft agreement and its first version (permission agreement:create)
+      security:
+        - DeploymentCredential: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAgreement'
+      responses:
+        '201':
+          description: >-
+            Created, together with an audit event. An identical retry within 24
+            hours returns the same status and body and writes nothing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agreement'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/agreements/{id}:
+    get:
+      operationId: getAgreement
+      summary: Read an agreement as its buyer or supplier (permission agreement:read)
+      security:
+        - DeploymentCredential: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/RequestID'
+      responses:
+        '200':
+          description: Found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agreement'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/reconciliation-runs:
+    post:
+      operationId: createReconciliationRun
+      summary: Evaluate and persist a run (permission reconciliation:submit)
+      security:
+        - DeploymentCredential: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReconciliationInput'
+      responses:
+        '200':
+          description: Identical retry; the stored run is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationRun'
+        '201':
+          description: Run persisted.
+          headers:
+            Location:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationRun'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/reconciliation-runs/{id}:
+    get:
+      operationId: getReconciliationRun
+      summary: Read a run of the caller's organization (permission reconciliation:read)
+      security:
+        - DeploymentCredential: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/RequestID'
+      responses:
+        '200':
+          description: Found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'

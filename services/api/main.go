@@ -10,11 +10,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Raizeo/AccordRail/internal/agreement/service"
+	"github.com/Raizeo/AccordRail/internal/authz"
 	"github.com/Raizeo/AccordRail/internal/platform/config"
 	"github.com/Raizeo/AccordRail/internal/platform/database"
 	"github.com/Raizeo/AccordRail/internal/platform/httpapi"
 	"github.com/Raizeo/AccordRail/internal/platform/logging"
 	"github.com/Raizeo/AccordRail/internal/platform/metrics"
+	reconciliationpg "github.com/Raizeo/AccordRail/internal/reconciliation/postgres"
 )
 
 func main() {
@@ -52,9 +55,16 @@ func run() error {
 	if cfg.MetricsEnabled {
 		metricsRegistry = metrics.NewRegistry()
 	}
+	// No identity provider has been chosen, so Authenticator is left nil and
+	// every /api/v1 request is answered with 401. A deployment enables the API
+	// by setting Authenticator here (see docs/api/README.md). The policy grants
+	// only the permissions listed on the caller's membership.
 	server := httpapi.NewServerWithOptions(pool, httpapi.Options{
-		MetricsEnabled: cfg.MetricsEnabled,
-		Metrics:        metricsRegistry,
+		MetricsEnabled:     cfg.MetricsEnabled,
+		Metrics:            metricsRegistry,
+		Agreements:         service.New(pool),
+		ReconciliationRuns: reconciliationpg.NewStore(pool),
+		Policy:             authz.NewDefaultPolicy(nil),
 	})
 	server.Addr = cfg.HTTPAddr
 	serverErr := make(chan error, 1)

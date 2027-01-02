@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Raizeo/AccordRail/internal/authz"
 	"github.com/Raizeo/AccordRail/internal/platform/metrics"
 )
 
@@ -19,6 +20,13 @@ type Pinger interface {
 type Options struct {
 	MetricsEnabled bool
 	Metrics        *metrics.Registry
+
+	// Agreements and ReconciliationRuns mount their /api/v1 routes when set.
+	Agreements         AgreementService
+	ReconciliationRuns ReconciliationStore
+	// Without both Authenticator and Policy, /api/v1 routes answer 401.
+	Authenticator Authenticator
+	Policy        authz.Policy
 }
 
 // NewServer builds the initial operational API surface without optional metrics.
@@ -53,6 +61,16 @@ func newServerWithOptions(pool Pinger, logger *slog.Logger, opts Options) *http.
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
+
+	v1 := api{logger: logger, authn: opts.Authenticator, policy: opts.Policy}
+	if opts.Agreements != nil {
+		mux.Handle("POST /api/v1/agreements", v1.authenticated(v1.createAgreement(opts.Agreements)))
+		mux.Handle("GET /api/v1/agreements/{id}", v1.authenticated(v1.getAgreement(opts.Agreements)))
+	}
+	if opts.ReconciliationRuns != nil {
+		mux.Handle("POST /api/v1/reconciliation-runs", v1.authenticated(v1.createReconciliationRun(opts.ReconciliationRuns)))
+		mux.Handle("GET /api/v1/reconciliation-runs/{id}", v1.authenticated(v1.getReconciliationRun(opts.ReconciliationRuns)))
+	}
 
 	var inner http.Handler = interceptMuxErrors(mux)
 	if opts.MetricsEnabled && opts.Metrics != nil {
@@ -119,6 +137,14 @@ func routeLabel(pattern string) string {
 		return "/healthz"
 	case "GET /readyz":
 		return "/readyz"
+	case "POST /api/v1/agreements":
+		return "/api/v1/agreements"
+	case "GET /api/v1/agreements/{id}":
+		return "/api/v1/agreements/{id}"
+	case "POST /api/v1/reconciliation-runs":
+		return "/api/v1/reconciliation-runs"
+	case "GET /api/v1/reconciliation-runs/{id}":
+		return "/api/v1/reconciliation-runs/{id}"
 	default:
 		return metrics.RouteUnmatched
 	}

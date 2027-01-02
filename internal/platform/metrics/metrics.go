@@ -46,8 +46,12 @@ var (
 	}
 
 	allowedRoutes = map[string]struct{}{
-		"/healthz": {},
-		"/readyz":  {},
+		"/healthz":                         {},
+		"/readyz":                          {},
+		"/api/v1/agreements":               {},
+		"/api/v1/agreements/{id}":          {},
+		"/api/v1/reconciliation-runs":      {},
+		"/api/v1/reconciliation-runs/{id}": {},
 	}
 
 	allowedOutcomes = map[string]struct{}{
